@@ -15,7 +15,7 @@ require (
 	golang.org/x/sys v0.50.0
 	golang.org/x/vuln v1.10.0
 	google.golang.org/grpc v1.85.0
-	k8s.io/cri-api v0.37.2
+	k8s.io/cri-api v0.37.3
 )
 
 require (
