@@ -14,7 +14,7 @@ require (
 	github.com/sirupsen/logrus v1.10.2
 	golang.org/x/sys v0.51.0
 	golang.org/x/vuln v1.11.0
-	google.golang.org/grpc v1.85.1
+	google.golang.org/grpc v1.86.0
 	k8s.io/cri-api v0.37.4
 )
 
