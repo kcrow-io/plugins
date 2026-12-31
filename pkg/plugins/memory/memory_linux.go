@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,292 +17,174 @@ import (
 	"github.com/opencontainers/cgroups"
 )
 
-const (
-	PluginName = "memory"
-	PluginIdx  = "10"
-)
+const PluginName = "memory"
 
-// Config represents the memory plugin configuration
 type Config struct {
-	// Disabled indicates whether the plugin is disabled
-	Disabled bool `json:"disabled,omitempty"`
-
+	Disabled          bool     `json:"disabled,omitempty"`
 	IncludeNamespaces []string `json:"include-namespace,omitempty"`
 	ExcludeNamespaces []string `json:"exclude-namespace,omitempty"`
 	HighRatio         float64  `json:"high-ratio,omitempty"`
 	LogPath           string   `json:"log_path,omitempty"`
 }
 
-// Plugin implements the memory management NRI plugin
 type Plugin struct {
-	stub.Stub
-	config                *Config
-	kubepodsMemoryHighSet atomic.Bool // tracks if kubepods.slice/memory.high has been set
+	config                Config
+	kubepodsMemoryHighSet atomic.Bool
 }
 
-// New creates a new memory plugin instance
 func New() *Plugin {
-	return &Plugin{
-		config: &Config{
-			HighRatio: 0.8, // Default to 80% memory usage
-		},
-	}
+	return &Plugin{config: Config{HighRatio: 0.8}}
 }
 
-// Name returns the plugin name
-func (p *Plugin) Name() string {
-	return PluginName
-}
+func (p *Plugin) Name() string { return PluginName }
 
-// Configure loads the plugin configuration and detects cgroup version
-func (p *Plugin) Configure(ctx context.Context, config, runtime, version string) (stub.EventMask, error) {
+func (p *Plugin) Configure(ctx context.Context, config, _, _ string) (stub.EventMask, error) {
 	logger := log.G(ctx).WithField(plugins.FieldName, PluginName)
-	logger.Info("Configuring memory plugin")
-	var mask api.EventMask
-	mask.Set(api.Event_START_CONTAINER)
-	// Override with config parameter if provided
 	if config != "" {
-		tempConfig := &Config{}
-		if err := json.Unmarshal([]byte(config), tempConfig); err != nil {
-			logger.WithError(err).Error("Failed to parse config parameter")
+		var cfg Config
+		if err := json.Unmarshal([]byte(config), &cfg); err != nil {
 			return 0, fmt.Errorf("failed to parse config parameter: %w", err)
 		}
-		p.config.Disabled = tempConfig.Disabled
-		// Merge config, being careful with float 0 values
-		if len(tempConfig.IncludeNamespaces) > 0 {
-			p.config.IncludeNamespaces = tempConfig.IncludeNamespaces
+		p.config.Disabled = cfg.Disabled
+		if len(cfg.IncludeNamespaces) > 0 {
+			p.config.IncludeNamespaces = cfg.IncludeNamespaces
 		}
-		if len(tempConfig.ExcludeNamespaces) > 0 {
-			p.config.ExcludeNamespaces = tempConfig.ExcludeNamespaces
+		if len(cfg.ExcludeNamespaces) > 0 {
+			p.config.ExcludeNamespaces = cfg.ExcludeNamespaces
 		}
-		// Only override High if it's explicitly set (not 0)
-		if tempConfig.HighRatio > 0 {
-			p.config.HighRatio = tempConfig.HighRatio
+		if cfg.HighRatio > 0 {
+			p.config.HighRatio = cfg.HighRatio
 		}
-		// Setup file logging if log_path is provided
-		if tempConfig.LogPath != "" {
-			p.config.LogPath = tempConfig.LogPath
-			if err := log.SetupFileLogging(p.config.LogPath); err != nil {
-				logger.WithError(err).Warnf("Failed to setup file logging to %s, continuing with stdout", p.config.LogPath)
+		if cfg.LogPath != "" {
+			p.config.LogPath = cfg.LogPath
+			if err := log.SetupFileLogging(cfg.LogPath); err != nil {
+				logger.WithError(err).Warnf("Failed to setup file logging to %s", cfg.LogPath)
 			}
 		}
 	}
 	log.PrintBuildInfo(ctx)
+	var mask api.EventMask
+	mask.Set(api.Event_START_CONTAINER)
 	if p.config.Disabled {
 		logger.Info("Memory plugin disabled")
 		return mask, nil
 	}
-	// Validate final configuration
 	if p.config.HighRatio <= 0 || p.config.HighRatio > 1 {
 		return 0, fmt.Errorf("invalid high percentage: %f (must be between 0 and 1)", p.config.HighRatio)
 	}
-
-	logger.WithField("config", p.config).
-		Info("Memory plugin configured")
-
-	// Subscribe to container start events only
+	logger.WithField("config", p.config).Info("Memory plugin configured")
 	return mask, nil
 }
 
-// StartContainer handles container start events and sets memory.high
-func (p *Plugin) StartContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) error {
-	logger := log.G(ctx).WithField(plugins.FieldName, PluginName).
-		WithField("container_name", container.Name).
-		WithField("pod_namespace", pod.Namespace)
-
-	if p.config.Disabled {
-		return nil
-	}
-
-	// Check if we should process this namespace
-	if !p.shouldProcessNamespace(pod.Namespace) {
-		logger.Debug("Skipping namespace")
-		return nil
-	}
-
-	// Set kubepods memory.high/soft_limit first (retry on failure)
-	if !p.kubepodsMemoryHighSet.Load() {
-		if err := p.setKubepodsMemoryHigh(ctx, container); err != nil {
-			logger.WithError(err).Warningf("Failed to set kubepods memory limit, will retry")
-		}
-	}
-
-	// Check if container has memory limit - if not, skip
-	if container.Linux == nil || container.Linux.Resources == nil || container.Linux.Resources.Memory == nil {
-		logger.Debug("Container has no memory resources configured, skipping")
-		return nil
-	}
-
-	memoryLimit := container.Linux.Resources.Memory.Limit
-	if memoryLimit == nil || memoryLimit.Value <= 0 {
-		logger.Debug("Container has no memory limit set, skipping")
-		return nil
-	}
-
-	// Calculate memory.high value based on configured ratio
-	memoryHigh := int64(float64(memoryLimit.Value) * p.config.HighRatio)
-
-	logger.WithField("memory_limit", memoryLimit.Value).
-		WithField("memory_high", memoryHigh).
-		WithField("high_ratio", p.config.HighRatio).
-		Info("Setting memoryHigh for container")
-
-	// Set memory.high using detected cgroup version
-	if err := p.setMemoryHigh(ctx, container, memoryHigh); err != nil {
-		logger.WithError(err).Warningf("Failed to set memoryHigh")
-	}
-
-	return nil
-}
-
-// setMemoryHigh sets memory.high (v2) or memory.soft_limit_in_bytes (v1)
-func (p *Plugin) setMemoryHigh(ctx context.Context, container *api.Container, memoryHigh int64) error {
-	logger := log.G(ctx).WithField(plugins.FieldName, PluginName).
-		WithField("container_id", container.Id).
-		WithField("container_name", container.Name)
-
-	// Get container cgroup path
-	if container.Linux == nil || container.Linux.CgroupsPath == "" {
-		return fmt.Errorf("container has no cgroup path")
-	}
-
-	cgroupPath := container.Linux.CgroupsPath
-	logger.WithField("cgroup_path", cgroupPath).Debug("Using container cgroup path")
-
-	// Prepare the value to write
-	memoryHighStr := strconv.FormatInt(memoryHigh, 10)
-
-	var err error
-	if cgroups.IsCgroup2UnifiedMode() {
-		// For cgroup v2, use memory.high
-		err = cgroup.WriteCgroupFile(cgroupPath, "", "memory.high", memoryHighStr)
-		if err != nil {
-			return fmt.Errorf("failed to write memory.high: %w", err)
-		}
-		logger.WithField("memory_high", memoryHigh).
-			Info("Successfully set memory.high")
-	} else {
-		// For cgroup v1, use memory.soft_limit_in_bytes
-		err = cgroup.WriteCgroupFile(cgroupPath, "memory", "memory.soft_limit_in_bytes", memoryHighStr)
-		if err != nil {
-			return fmt.Errorf("failed to write memory.soft_limit_in_bytes: %w", err)
-		}
-		logger.WithField("memory_soft_limit", memoryHigh).
-			Info("Successfully set memory.soft_limit_in_bytes")
-	}
-
-	return nil
-}
-
-// setKubepodsMemoryHigh sets memory.high (v2) or memory.soft_limit_in_bytes (v1) for kubepods
-// Retries on failure until successful
-func (p *Plugin) setKubepodsMemoryHigh(ctx context.Context, container *api.Container) error {
-	logger := log.G(ctx).WithField(plugins.FieldName, PluginName)
-
-	if container.Linux == nil || container.Linux.CgroupsPath == "" {
-		return fmt.Errorf("container has no cgroup path")
-	}
-
-	cgroupPath := container.Linux.CgroupsPath
-	normalizedPath := cgroup.NormalizeCgroupPath(cgroupPath)
-
-	if normalizedPath == "" {
-		return fmt.Errorf("cgroup path is empty")
-	}
-
-	// Extract kubepods path (first level)
-	kubepods, _, _ := strings.Cut(normalizedPath, "/")
-	if kubepods == "" {
-		return fmt.Errorf("could not extract kubepods path from: %s", normalizedPath)
-	}
-
-	logger.WithField("kubepods_path", kubepods).Debug("Found kubepods cgroup path")
-
-	var (
-		memoryLimitPath  string
-		memoryLimitFile  string
-		memoryTargetFile string
-	)
-
-	if cgroups.IsCgroup2UnifiedMode() {
-		// cgroup v2 paths
-		memoryLimitPath = fmt.Sprintf("/sys/fs/cgroup/%s/memory.max", kubepods)
-		memoryLimitFile = "memory.max"
-		memoryTargetFile = "memory.high"
-	} else {
-		// cgroup v1 paths
-		memoryLimitPath = fmt.Sprintf("/sys/fs/cgroup/memory/%s/memory.limit_in_bytes", kubepods)
-		memoryLimitFile = "memory.limit_in_bytes"
-		memoryTargetFile = "memory.soft_limit_in_bytes"
-	}
-
-	// Read memory limit from kubepods
-	data, err := os.ReadFile(memoryLimitPath)
-	if err != nil {
-		return fmt.Errorf("failed to read %s from %s: %w", memoryLimitFile, kubepods, err)
-	}
-
-	memoryLimitStr := strings.TrimSpace(string(data))
-
-	// Handle "max" value (v2) or very large values indicating unlimited
-	if memoryLimitStr == "max" {
-		logger.Infof("kubepods %s is 'max' (unlimited), will retry later", memoryLimitFile)
-		return nil
-	}
-
-	memoryLimit, err := strconv.ParseInt(memoryLimitStr, 10, 64)
-	if err != nil {
-		return fmt.Errorf("failed to parse %s value '%s': %w", memoryLimitFile, memoryLimitStr, err)
-	}
-
-	// Calculate target value based on ratio, with max reduction of 200MB
-	memoryTarget := int64(float64(memoryLimit) * p.config.HighRatio)
-	maxReduction := int64(200 * 1024 * 1024) // 200MB
-	if memoryLimit-memoryTarget > maxReduction {
-		memoryTarget = memoryLimit - maxReduction
-	}
-	if memoryTarget < 0 {
-		logger.WithField(memoryLimitFile, memoryLimit).
-			Warnf("kubepods high memory(%d) too low, skipping %s setting", memoryTarget, memoryTargetFile)
-		p.kubepodsMemoryHighSet.Store(true)
-		return nil
-	}
-
-	logger.WithField(memoryLimitFile, memoryLimit).
-		WithField(memoryTargetFile, memoryTarget).
-		WithField("high_ratio", p.config.HighRatio).
-		Infof("Setting kubepods %s", memoryTargetFile)
-
-	// Write to kubepods
-	memoryTargetStr := strconv.FormatInt(memoryTarget, 10)
-	var parentPath string
-	if cgroups.IsCgroup2UnifiedMode() {
-		parentPath = fmt.Sprintf("/sys/fs/cgroup/%s/%s", kubepods, memoryTargetFile)
-	} else {
-		parentPath = fmt.Sprintf("/sys/fs/cgroup/memory/%s/%s", kubepods, memoryTargetFile)
-	}
-
-	if err := os.WriteFile(parentPath, []byte(memoryTargetStr), 0644); err != nil {
-		return fmt.Errorf("failed to write %s to %s: %w", memoryTargetFile, parentPath, err)
-	}
-
-	logger.Infof("Successfully set kubepods %s", memoryTargetFile)
-	p.kubepodsMemoryHighSet.Store(true)
-
-	return nil
-}
-
-// shouldProcessNamespace checks if the namespace should be processed
 func (p *Plugin) shouldProcessNamespace(namespace string) bool {
-	// If include list is specified, namespace must be in it
 	if len(p.config.IncludeNamespaces) > 0 {
 		return slices.Contains(p.config.IncludeNamespaces, namespace)
 	}
+	return !slices.Contains(p.config.ExcludeNamespaces, namespace)
+}
 
-	// If exclude list is specified, namespace must not be in it
-	if len(p.config.ExcludeNamespaces) > 0 {
-		return !slices.Contains(p.config.ExcludeNamespaces, namespace)
+// Synchronize initializes only the shared limit, without changing live containers.
+func (p *Plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
+	if !p.config.Disabled && !p.kubepodsMemoryHighSet.Load() {
+		p.ensureKubepodsMemoryHigh(ctx, p.syncRoot(pods, containers))
+	}
+	return nil, nil
+}
+
+func (p *Plugin) syncRoot(pods []*api.PodSandbox, containers []*api.Container) string {
+	eligible := make(map[string]bool, len(pods))
+	for _, pod := range pods {
+		if pod.GetId() != "" && p.shouldProcessNamespace(pod.GetNamespace()) {
+			eligible[pod.GetId()] = true
+		}
+	}
+	for _, ctr := range containers {
+		if !eligible[ctr.GetPodSandboxId()] {
+			continue
+		}
+		if root := kubepodsRoot(ctr); root != "" {
+			return root
+		}
+	}
+	return ""
+}
+
+func kubepodsRoot(ctr *api.Container) string {
+	path := cgroup.NormalizeCgroupPath(ctr.GetLinux().GetCgroupsPath())
+	root, _, _ := strings.Cut(path, "/")
+	if root == "kubepods.slice" || root == "kubepods" {
+		return root
+	}
+	return ""
+}
+
+func memoryFiles() (limit, high string) {
+	if cgroups.IsCgroup2UnifiedMode() {
+		return "memory.max", "memory.high"
+	}
+	return "memory.limit_in_bytes", "memory.soft_limit_in_bytes"
+}
+
+func (p *Plugin) StartContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) error {
+	if p.config.Disabled || !p.shouldProcessNamespace(pod.GetNamespace()) {
+		return nil
+	}
+	if !p.kubepodsMemoryHighSet.Load() {
+		p.ensureKubepodsMemoryHigh(ctx, kubepodsRoot(ctr))
 	}
 
-	return true
+	linux := ctr.GetLinux()
+	limit := linux.GetResources().GetMemory().GetLimit().GetValue()
+	if limit <= 0 {
+		return nil
+	}
+	logger := log.G(ctx).WithField(plugins.FieldName, PluginName).
+		WithField("container_name", ctr.GetName()).WithField("pod_namespace", pod.GetNamespace())
+	if linux.GetCgroupsPath() == "" {
+		logger.Warn("Container has no cgroup path")
+		return nil
+	}
+	_, file := memoryFiles()
+	high := int64(float64(limit) * p.config.HighRatio)
+	if err := cgroup.WriteCgroupFile(linux.GetCgroupsPath(), "memory", file, strconv.FormatInt(high, 10)); err != nil {
+		logger.WithError(err).Warnf("Failed to set %s", file)
+	} else {
+		logger.WithField(file, high).Infof("Successfully set %s", file)
+	}
+	return nil
+}
+
+func (p *Plugin) kubepodsHigh(limit int64) int64 {
+	const maxReduction = 200 << 20 // 200 MiB
+	return max(int64(float64(limit)*p.config.HighRatio), limit-maxReduction)
+}
+
+func (p *Plugin) ensureKubepodsMemoryHigh(ctx context.Context, root string) {
+	if root == "" {
+		return
+	}
+	logger := log.G(ctx).WithField(plugins.FieldName, PluginName).WithField("kubepods_path", root)
+	limitFile, highFile := memoryFiles()
+	value, err := cgroup.ReadCgroupFile(root, "memory", limitFile)
+	if err != nil {
+		logger.WithError(err).Warnf("Failed to read kubepods %s", limitFile)
+		return
+	}
+	value = strings.TrimSpace(value)
+	if value == "max" {
+		logger.Infof("kubepods %s is unlimited, will retry on container start", limitFile)
+		return
+	}
+	limit, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || limit < 0 {
+		logger.Warnf("Invalid kubepods %s: %q", limitFile, value)
+		return
+	}
+	high := p.kubepodsHigh(limit)
+	if err := cgroup.WriteCgroupFile(root, "memory", highFile, strconv.FormatInt(high, 10)); err != nil {
+		logger.WithError(err).Warnf("Failed to set kubepods %s", highFile)
+		return
+	}
+	p.kubepodsMemoryHighSet.Store(true)
+	logger.WithField(highFile, high).Infof("Successfully set kubepods %s", highFile)
 }
